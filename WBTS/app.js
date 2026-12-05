@@ -15,13 +15,10 @@
 		pen: [1.6, 3.2, 6.5],
 		highlighter: [10, 18, 30],
 		eraser: [12, 28, 60],
-		// A ball pen draws a little under its named width, so these run thicker to come
-		// out at the same weight as a hand-drawn line.
-		shape: [2.3, 4.2, 8],
-		graph: [1.2, 2.2, 3.6],
 	};
-	// The size picked for each tool, as an index into SIZES.
-	var sizeChoice = { pen: 1, highlighter: 1, eraser: 1, shape: 1, graph: 1 };
+	// The size picked for each tool, as an index into SIZES. Lines, shapes and graphs
+	// have no thickness of their own: they use the pen's, so they match the writing.
+	var sizeChoice = { pen: 1, highlighter: 1, eraser: 1 };
 	var MIN_ZOOM = 0.1;
 	var MAX_ZOOM = 8;
 	var GRID = 24;
@@ -37,8 +34,11 @@
 	// The lasso picks up what's already on the page instead of adding to it.
 	var LASSO = "lasso";
 	// Dragged out rather than drawn: straight lines, arrows, circles and boxes, and a
-	// set of axes with sums drawn on it.
+	// graph of a sum.
 	var GRAPH = "graph";
+	// A glowing red trail that fades away behind the tip, for pointing at things. It
+	// never goes on the page.
+	var LASER = "laser";
 	// fountain, ball or brush, like GoodNotes.
 	var penType = "fountain";
 	// The colour picked for each inking tool. Highlighter colours start with "hl-".
@@ -294,6 +294,24 @@
 			w *= pen.tip + (1 - pen.tip) * Math.sqrt(Math.max(0, f));
 		}
 		return w;
+	}
+
+	// How thick the fountain pen draws at the thickness picked, held at an ordinary
+	// pressure. Lines, shapes and graphs are drawn this thick so they sit with the writing.
+	function fountainWidth() {
+		var pen = PENS.fountain;
+		return SIZES.pen[sizeChoice.pen] * (pen.base + pen.press * 0.5);
+	}
+
+	// Lines and shapes are laid down with the ball pen, which draws a set fraction of its
+	// named size; this is the size that comes out as thick as the fountain pen.
+	function shapeSize() {
+		return fountainWidth() / PENS.ball.base;
+	}
+
+	// Whose thickness a tool uses.
+	function sizeOwner(t) {
+		return t === SHAPE || t === GRAPH ? "pen" : t;
 	}
 
 	function addCircle(path, x, y, w) {
@@ -740,7 +758,7 @@
 	}
 
 	// Some things on the page aren't strokes but rectangles with a middle, a size and a
-	// turn: a pasted picture, and a set of axes. They share this much.
+	// turn: a pasted picture, and a graph. They share this much.
 	function isFramed(a) {
 		return a.tool === "image" || a.tool === "graph";
 	}
@@ -1249,7 +1267,7 @@
 	}
 
 	function renderLive() {
-		if (!current && !sel && !lasso && !shaping) {
+		if (!current && !sel && !lasso && !shaping && !laserTrails.length) {
 			if (liveDrawn) wipe(live);
 			liveDrawn = false;
 			return;
@@ -1261,6 +1279,109 @@
 		if (lasso) drawLasso();
 		if (shaping) drawShaping(live);
 		if (current) drawCurrent();
+		if (laserTrails.length) drawLaser(live);
+	}
+
+	// ---------- Laser pointer ----------
+	//
+	// A red line that follows the Pencil and fades away behind it, for pointing at
+	// things while explaining them. It's drawn on the live layer only: nothing goes on
+	// the page, into Undo, or into a notes code.
+
+	// How long a bit of the trail lasts after it's drawn, in milliseconds.
+	var LASER_LIFE = 650;
+	// Trails still showing, newest last. Each is { points: [{ x, y, t }], held }.
+	var laserTrails = [];
+	// The trail the Pencil is drawing now.
+	var laserTrail = null;
+
+	function laserPoint(e) {
+		var p = toPage(e);
+		p.t = performance.now();
+		return p;
+	}
+
+	function startLaser(e) {
+		activeId = e.pointerId;
+		activeType = e.pointerType;
+		laserTrail = { points: [laserPoint(e)], held: true };
+		laserTrails.push(laserTrail);
+		requestRender();
+	}
+
+	function moveLaser(e) {
+		var events = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+		if (!events || !events.length) events = [e];
+		for (var i = 0; i < events.length; i++) laserTrail.points.push(laserPoint(events[i]));
+		requestRender();
+	}
+
+	function endLaser() {
+		if (laserTrail) laserTrail.held = false;
+		laserTrail = null;
+		activeId = null;
+		activeType = null;
+		requestRender();
+	}
+
+	// Drops what has faded, and says whether anything is left to show.
+	function trimLaser(now) {
+		laserTrails = laserTrails.filter(function (tr) {
+			var pts = tr.points;
+			var gone = 0;
+			while (gone < pts.length && now - pts[gone].t > LASER_LIFE) gone++;
+			// Keep the last point while the Pencil is still down, so the tip stays lit.
+			if (tr.held && gone >= pts.length) gone = pts.length - 1;
+			if (gone) tr.points = pts.slice(gone);
+			return tr.points.length > 0;
+		});
+		return laserTrails.length > 0;
+	}
+
+	// Sizes are in screen pixels, so the laser looks the same at any zoom.
+	function drawLaser(ctx) {
+		var now = performance.now();
+		if (!trimLaser(now)) return;
+		applyView(ctx);
+		ctx.save();
+		ctx.globalCompositeOperation = "source-over";
+		ctx.setLineDash([]);
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		var px = 1 / view.s;
+		// A soft red glow, then a bright core on top.
+		[
+			{ width: 12, color: "rgba(255, 45, 35, 0.22)" },
+			{ width: 6, color: "rgba(255, 45, 35, 0.9)" },
+			{ width: 2.2, color: "rgba(255, 225, 220, 1)" },
+		].forEach(function (layer) {
+			ctx.strokeStyle = layer.color;
+			ctx.fillStyle = layer.color;
+			ctx.lineWidth = layer.width * px;
+			laserTrails.forEach(function (tr) {
+				var pts = tr.points;
+				// Each piece fades and thins with age, so the tail melts away.
+				for (var i = 1; i < pts.length; i++) {
+					var life = 1 - (now - pts[i].t) / LASER_LIFE;
+					if (life <= 0) continue;
+					ctx.globalAlpha = Math.min(1, life * 1.4);
+					ctx.lineWidth = layer.width * px * (0.35 + 0.65 * life);
+					ctx.beginPath();
+					ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+					ctx.lineTo(pts[i].x, pts[i].y);
+					ctx.stroke();
+				}
+				// The dot under the Pencil's tip.
+				if (tr.held) {
+					var tip = pts[pts.length - 1];
+					ctx.globalAlpha = 1;
+					ctx.beginPath();
+					ctx.arc(tip.x, tip.y, layer.width * px * 0.75, 0, Math.PI * 2);
+					ctx.fill();
+				}
+			});
+		});
+		ctx.restore();
 	}
 
 	function drawCurrent() {
@@ -1346,6 +1467,11 @@
 		if (liveDirty) {
 			liveDirty = false;
 			renderLive();
+		}
+		// A laser trail fades a little more every frame until it's gone.
+		if (laserTrails.length) {
+			liveDirty = true;
+			more = true;
 		}
 		if (more) schedule();
 	}
@@ -1565,17 +1691,21 @@
 			return;
 		}
 
-		// A line, a circle or a set of axes is dragged out. Same rules: a finger landing
-		// while the Pencil draws is a palm, two fingers still move the page.
-		if (tool === SHAPE || tool === GRAPH) {
+		// A line, a circle or a graph is dragged out, and the laser drawn. Same rules: a
+		// finger landing while the Pencil draws is a palm, two fingers still move the page.
+		if (tool === SHAPE || tool === GRAPH || tool === LASER) {
+			var busy = tool === LASER ? !!laserTrail : !!shaping;
+			var stop = tool === LASER ? endLaser : function () {
+				endShape(true);
+			};
 			if (e.pointerType === "touch") {
-				if (activeType === "pen" && shaping) {
+				if (activeType === "pen" && busy) {
 					ignored.add(e.pointerId);
 					return;
 				}
 				touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
 				if (pencilSeen || touchLock || touches.size > 1) {
-					if (activeType === "touch" && shaping) endShape(true);
+					if (activeType === "touch" && busy) stop();
 					touchLock = true;
 					resetGesture();
 					return;
@@ -1583,14 +1713,19 @@
 			}
 			if (e.pointerType === "pen") {
 				pencilSeen = true;
-				if (activeType !== "pen" && shaping) endShape(true);
+				if (activeType !== "pen" && busy) {
+					stop();
+					busy = false;
+				}
 				touches.forEach(function (_, id) {
 					ignored.add(id);
 				});
 				touches.clear();
 				gesture = null;
 			}
-			if (!shaping) startShape(e);
+			if (busy) return;
+			if (tool === LASER) startLaser(e);
+			else startShape(e);
 			return;
 		}
 
@@ -1636,6 +1771,10 @@
 			moveShape(e);
 			return;
 		}
+		if (laserTrail && e.pointerId === activeId) {
+			moveLaser(e);
+			return;
+		}
 		if (current && e.pointerId === activeId) {
 			moveStroke(e);
 			return;
@@ -1657,6 +1796,10 @@
 		if (shaping && e.pointerId === activeId) {
 			// A cancelled drag is a palm or a second finger: no mark either way.
 			endShape(cancelled && activeType !== "pen");
+			return;
+		}
+		if (laserTrail && e.pointerId === activeId) {
+			endLaser();
 			return;
 		}
 		if (!current || e.pointerId !== activeId) return;
@@ -1808,9 +1951,9 @@
 		tool = name;
 		if (name === "pen" || name === "highlighter") inkTool = name;
 		press(".tool", "tool", tool);
-		// The lasso has no colour or thickness of its own, so neither picker shows.
-		var picking = tool !== LASSO;
-		// Lines and axes take the pen's colours: a highlighter-yellow graph is no use.
+		// The lasso and the laser have no colour or thickness of their own, so neither picker shows.
+		var picking = tool !== LASSO && tool !== LASER;
+		// Lines and graphs take the pen's colours: a highlighter-yellow graph is no use.
 		var showing = tool === SHAPE || tool === GRAPH ? "pen" : inkTool;
 		// Show the colours of the pen or the highlighter, whichever is in hand or was last.
 		document.querySelectorAll(".swatches").forEach(function (g) {
@@ -1821,8 +1964,8 @@
 			d.hidden = !picking;
 		});
 		press(".swatch", "color", colorChoice[showing]);
-		// Each tool remembers its own thickness.
-		if (picking) press(".size", "size", String(sizeChoice[tool]));
+		// Each tool remembers its own thickness, bar lines and graphs, which share the pen's.
+		if (picking) press(".size", "size", String(sizeChoice[sizeOwner(tool)]));
 	}
 
 	document.querySelectorAll(".tool").forEach(function (b) {
@@ -1983,7 +2126,7 @@
 	document.querySelectorAll(".size").forEach(function (b) {
 		b.addEventListener("click", function () {
 			if (openPicker(b)) return;
-			sizeChoice[tool] = Number(b.dataset.size);
+			sizeChoice[sizeOwner(tool)] = Number(b.dataset.size);
 			press(".size", "size", b.dataset.size);
 		});
 	});
@@ -3369,7 +3512,7 @@
 	}
 
 	// The colour and thickness a shape is drawn with. Shapes share the pen's colours;
-	// a highlighter-yellow set of axes would be no use to anyone.
+	// a highlighter-yellow graph would be no use to anyone.
 	function shapeColor() {
 		return colorChoice.pen;
 	}
@@ -3439,7 +3582,7 @@
 			var dy = to.y - from.y;
 			var len = len2(dx, dy);
 			if (len > 1e-6) {
-				var size = SIZES[SHAPE][sizeChoice[SHAPE]];
+				var size = shapeSize();
 				var head = clamp(len * 0.22, size * 2.5, size * 7);
 				var ux = dx / len;
 				var uy = dy / len;
@@ -3474,7 +3617,7 @@
 		if (shaping.kind === "graph") {
 			// A graph is placed by its corners, so the frame is what's shown.
 			ctx.strokeStyle = palette[shapeColor()] || palette.ink;
-			ctx.lineWidth = SIZES.graph[sizeChoice.graph] / view.s;
+			ctx.lineWidth = 1.5 / view.s;
 			ctx.globalAlpha = 0.7;
 			ctx.beginPath();
 			ctx.rect(Math.min(ends.from.x, ends.to.x), Math.min(ends.from.y, ends.to.y), Math.abs(ends.to.x - ends.from.x), Math.abs(ends.to.y - ends.from.y));
@@ -3484,7 +3627,7 @@
 		}
 		ctx.strokeStyle = palette[shapeColor()] || palette.ink;
 		// The ball pen draws a little under its named width, so the preview matches.
-		ctx.lineWidth = SIZES[SHAPE][sizeChoice[SHAPE]] * 0.7;
+		ctx.lineWidth = shapeSize() * PENS.ball.base;
 		ctx.beginPath();
 		shapeRuns(shaping.kind, ends.from, ends.to).forEach(function (run) {
 			ctx.moveTo(run[0].x, run[0].y);
@@ -3524,6 +3667,13 @@
 		}
 		var ends = shapeEnds(g);
 		if (g.kind === "graph") {
+			// Nothing to draw yet: ask for a function, then put it where it was dragged.
+			if (!graphPlan.funcs.length) {
+				requestRender(true);
+				showGraphDialog(null);
+				graphPending = g.moved ? ends : null;
+				return;
+			}
 			addGraph(g.moved ? ends : null);
 			return;
 		}
@@ -3532,7 +3682,7 @@
 			requestRender(true);
 			return;
 		}
-		var size = SIZES[SHAPE][sizeChoice[SHAPE]];
+		var size = shapeSize();
 		var color = shapeColor();
 		addActions(
 			shapeRuns(g.kind, ends.from, ends.to).map(function (run) {
@@ -3864,32 +4014,13 @@
 		return fn;
 	}
 
-	// ---------- Axes and graphs ----------
+	// ---------- Graphs ----------
 	//
-	// A set of axes is one thing on the page, like a pasted picture: a middle, a size and
+	// A graph is one thing on the page, like a pasted picture: a middle, a size and
 	// a turn, so the lasso moves, resizes and turns it. It holds the window of numbers it
 	// shows and the sums drawn on it, and it draws itself from those every time, so a
 	// curve is smooth however far you zoom in and a notes code carries the whole graph in
 	// a few dozen characters.
-
-	// A step that lands on 1, 2 or 5 times a power of ten, so the numbers along the axis
-	// read nicely.
-	function niceStep(span, want) {
-		if (!(span > 0)) return 1;
-		var rough = span / Math.max(1, want);
-		var pow = Math.pow(10, Math.floor(Math.log(rough) / Math.LN10));
-		var n = rough / pow;
-		return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * pow;
-	}
-
-	// The number to write by a tick, with no trailing noise from the arithmetic.
-	function tickLabel(v, step) {
-		var places = clamp(Math.ceil(-Math.log(step) / Math.LN10 + 0.2), 0, 6);
-		var s = v.toFixed(places);
-		if (s.indexOf(".") >= 0) s = s.replace(/0+$/, "").replace(/\.$/, "");
-		if (s === "-0") s = "0";
-		return s;
-	}
 
 	// Everything needed to draw one: where the window sits inside the frame.
 	function graphFrame(a) {
@@ -3909,19 +4040,13 @@
 		};
 	}
 
+	// Only the curves are drawn: no axes, ticks or numbers. The frame is the window of
+	// numbers they're drawn in, and nothing shows outside it.
 	function drawGraph(ctx, a, zoom) {
 		var f = graphFrame(a);
 		var colors = ctx.__colors || palette;
-		var axisColor = colors[a.color] || colors.ink;
-		var font = clamp(Math.min(a.w, a.h) / 26, 5, 24);
-		// Ticks about this far apart on screen, so a graph you've zoomed into or shrunk
-		// doesn't end up with numbers on top of each other.
-		var stepX = niceStep(a.x1 - a.x0, clamp((a.w * zoom) / 72, 2, 14));
-		var stepY = niceStep(a.y1 - a.y0, clamp((a.h * zoom) / 56, 2, 14));
-		// How far a tick reaches each side of the axis. Measured against the thickness of
-		// the line rather than the size of the frame, so they stay small nicks on the
-		// axis - as on a ruler - instead of growing into crosshairs on a big graph.
-		var tick = clamp(a.size * 0.8, 0.6, 2.5);
+		var lineColor = colors[a.color] || colors.ink;
+		var i;
 
 		ctx.save();
 		ctx.globalCompositeOperation = "source-over";
@@ -3933,97 +4058,15 @@
 		ctx.rect(-a.w / 2, -a.h / 2, a.w, a.h);
 		ctx.save();
 		ctx.clip();
-
-		var i;
-		var v;
-		// The squares behind, if they're wanted.
-		if (a.grid) {
-			ctx.strokeStyle = axisColor;
-			ctx.globalAlpha = 0.16;
-			ctx.lineWidth = a.size * 0.5;
-			ctx.beginPath();
-			for (i = Math.ceil(a.x0 / stepX); i * stepX <= a.x1; i++) {
-				v = f.px(i * stepX);
-				ctx.moveTo(v, -a.h / 2);
-				ctx.lineTo(v, a.h / 2);
-			}
-			for (i = Math.ceil(a.y0 / stepY); i * stepY <= a.y1; i++) {
-				v = f.py(i * stepY);
-				ctx.moveTo(-a.w / 2, v);
-				ctx.lineTo(a.w / 2, v);
-			}
-			ctx.stroke();
-			ctx.globalAlpha = 1;
-		}
-
-		// The two axes, kept inside the frame when the origin is off the edge.
-		var zeroX = clamp(f.px(0), -a.w / 2, a.w / 2);
-		var zeroY = clamp(f.py(0), -a.h / 2, a.h / 2);
-		ctx.strokeStyle = axisColor;
-		ctx.fillStyle = axisColor;
-		ctx.lineWidth = a.size;
-		ctx.beginPath();
-		ctx.moveTo(-a.w / 2, zeroY);
-		ctx.lineTo(a.w / 2, zeroY);
-		ctx.moveTo(zeroX, -a.h / 2);
-		ctx.lineTo(zeroX, a.h / 2);
-		ctx.stroke();
-
-		// Ticks, and a number under or beside each.
-		ctx.lineWidth = a.size * 0.8;
-		ctx.beginPath();
-		for (i = Math.ceil(a.x0 / stepX); i * stepX <= a.x1; i++) {
-			if (i === 0) continue;
-			v = f.px(i * stepX);
-			ctx.moveTo(v, zeroY - tick);
-			ctx.lineTo(v, zeroY + tick);
-		}
-		for (i = Math.ceil(a.y0 / stepY); i * stepY <= a.y1; i++) {
-			if (i === 0) continue;
-			v = f.py(i * stepY);
-			ctx.moveTo(zeroX - tick, v);
-			ctx.lineTo(zeroX + tick, v);
-		}
-		ctx.stroke();
-
-		// The numbers, when they're wanted. Bare axes with ticks on them are what most
-		// working out needs; numbers are for a graph meant to be read off.
-		if (a.labels && font * zoom > 5) {
-			ctx.font = font + "px ui-sans-serif, -apple-system, Helvetica, Arial, sans-serif";
-			ctx.textAlign = "center";
-			ctx.textBaseline = "top";
-			for (i = Math.ceil(a.x0 / stepX); i * stepX <= a.x1; i++) {
-				if (i === 0) continue;
-				v = f.px(i * stepX);
-				// Numbers go under the axis, or above it when it's at the bottom.
-				var below = zeroY + tick + font * 0.25;
-				if (below + font > a.h / 2) below = zeroY - tick - font * 1.25;
-				ctx.fillText(tickLabel(i * stepX, stepX), v, below);
-			}
-			ctx.textAlign = "right";
-			ctx.textBaseline = "middle";
-			for (i = Math.ceil(a.y0 / stepY); i * stepY <= a.y1; i++) {
-				if (i === 0) continue;
-				v = f.py(i * stepY);
-				var leftOf = zeroX - tick - font * 0.3;
-				ctx.textAlign = leftOf - font * 2 < -a.w / 2 ? "left" : "right";
-				if (ctx.textAlign === "left") leftOf = zeroX + tick + font * 0.3;
-				ctx.fillText(tickLabel(i * stepY, stepY), leftOf, v);
-			}
-			// The origin, named once.
-			if (f.px(0) > -a.w / 2 + font && f.py(0) < a.h / 2 - font) {
-				ctx.textAlign = "right";
-				ctx.textBaseline = "top";
-				ctx.fillText("0", zeroX - tick - font * 0.3, zeroY + tick + font * 0.25);
-			}
-		}
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
 
 		// The curves.
 		(a.funcs || []).forEach(function (fun) {
 			var fn = graphFn(fun);
 			if (!fn) return;
-			ctx.strokeStyle = colors[fun.color] || axisColor;
-			ctx.lineWidth = a.size * 1.3;
+			ctx.strokeStyle = colors[fun.color] || lineColor;
+			ctx.lineWidth = a.size;
 			// One step for every pixel across the frame, so it stays smooth at any zoom.
 			var steps = Math.round(clamp(a.w * zoom, 48, 4000));
 			var span = a.x1 - a.x0;
@@ -4086,17 +4129,26 @@
 		// Until a y range is typed in, it's worked out from the shape of the frame so a
 		// step up is as long as a step across and a circle comes out round.
 		ySet: false,
-		// Bare axes by default: the squares behind and the numbers are both there to be
-		// turned on when a graph is meant to be read off rather than worked on.
-		grid: false,
-		labels: false,
 		funcs: [],
 	};
 	// Curves are coloured in this order, so a second function doesn't land on top of the
 	// first in the same colour.
-	var GRAPH_COLORS = ["blue", "red", "green", "purple", "orange", "ink"];
+	var GRAPH_COLORS = ["ink", "blue", "red", "green", "purple", "orange"];
+	// Where a graph dragged out before any function was typed is to go, once one is.
+	var graphPending = null;
 
-	// Puts a set of axes on the page. ends: the corners dragged out, or null to drop one
+	// The first curve takes the graph's own colour, the pen's when it was drawn; the rest
+	// take the others in turn.
+	function curveColors(funcs, first) {
+		var rest = GRAPH_COLORS.filter(function (c) {
+			return c !== first;
+		});
+		return funcs.map(function (f, i) {
+			return { expr: f.expr, color: i ? rest[(i - 1) % rest.length] : first };
+		});
+	}
+
+	// Puts a graph on the page. ends: the corners dragged out, or null to drop one
 	// of a comfortable size in the middle of the view.
 	function addGraph(ends) {
 		var w;
@@ -4140,13 +4192,10 @@
 			x1: graphPlan.x1,
 			y0: y0,
 			y1: y1,
-			grid: graphPlan.grid,
-			labels: graphPlan.labels,
 			color: shapeColor(),
-			size: SIZES.graph[sizeChoice.graph] / view.s,
-			funcs: graphPlan.funcs.map(function (f) {
-				return { expr: f.expr, color: f.color };
-			}),
+			// As thick as the fountain pen.
+			size: fountainWidth(),
+			funcs: curveColors(graphPlan.funcs, shapeColor()),
 		};
 		a.box = frameBox(a);
 		// The lasso comes out holding it, so it can be placed straight away.
@@ -4161,8 +4210,6 @@
 	var graphDialog = document.getElementById("graph-dialog");
 	var graphText = document.getElementById("graph-text");
 	var graphError = document.getElementById("graph-error");
-	var graphGridBox = document.getElementById("graph-grid");
-	var graphLabelBox = document.getElementById("graph-labels");
 	var graphFields = {
 		x0: document.getElementById("graph-x0"),
 		x1: document.getElementById("graph-x1"),
@@ -4174,6 +4221,7 @@
 
 	function showGraphDialog(target) {
 		graphEditing = target || null;
+		graphPending = null;
 		var from = target || graphPlan;
 		graphText.value = (target ? target.funcs : graphPlan.funcs)
 			.map(function (f) {
@@ -4184,10 +4232,8 @@
 		graphFields.x1.value = String(round4(from.x1));
 		graphFields.y0.value = String(round4(from.y0));
 		graphFields.y1.value = String(round4(from.y1));
-		graphGridBox.checked = !!from.grid;
-		graphLabelBox.checked = !!from.labels;
 		graphError.textContent = "";
-		document.getElementById("graph-title").textContent = target ? "This graph" : "Axes and graphs";
+		document.getElementById("graph-title").textContent = target ? "This graph" : "Graph";
 		document.getElementById("graph-apply").textContent = target ? "Apply" : "Draw it";
 		if (graphDialog.showModal) graphDialog.showModal();
 		else graphDialog.setAttribute("open", "");
@@ -4198,6 +4244,7 @@
 		if (graphDialog.close) graphDialog.close();
 		else graphDialog.removeAttribute("open");
 		graphEditing = null;
+		graphPending = null;
 	}
 
 	// Enough places for anything anyone types, without the arithmetic's own noise.
@@ -4217,18 +4264,16 @@
 		if (want.y1 - want.y0 <= 0) throw new Error("y has to run from a smaller number to a bigger one");
 		var lines = graphText.value.split("\n");
 		var funcs = [];
-		var used = 0;
 		for (var i = 0; i < lines.length; i++) {
 			var line = lines[i].trim();
 			if (!line) continue;
 			if (line.length > 200) throw new Error("That sum is too long");
 			// Read it now so a mistake is caught while the dialog is still open.
 			compileMath(line);
-			funcs.push({ expr: line, color: GRAPH_COLORS[used % GRAPH_COLORS.length] });
-			used++;
+			funcs.push({ expr: line });
 		}
-		want.grid = !!graphGridBox.checked;
-		want.labels = !!graphLabelBox.checked;
+		// With no axes, a graph with no curve on it would be nothing at all.
+		if (!funcs.length) throw new Error("Type a function to draw, such as x^2");
 		want.funcs = funcs;
 		return want;
 	}
@@ -4247,14 +4292,13 @@
 		graphPlan.x1 = want.x1;
 		graphPlan.y0 = want.y0;
 		graphPlan.y1 = want.y1;
-		graphPlan.grid = want.grid;
-		graphPlan.labels = want.labels;
 		graphPlan.funcs = want.funcs;
 		// A y range typed in is used as typed; left alone, it follows the frame's shape.
 		if (!target) graphPlan.ySet = true;
+		var place = graphPending;
 		closeGraphDialog();
 		if (!target) {
-			addGraph(null);
+			addGraph(place);
 			return;
 		}
 		// Changing one that's already on the page is a step like any other.
@@ -4263,8 +4307,6 @@
 			x1: target.x1,
 			y0: target.y0,
 			y1: target.y1,
-			grid: target.grid,
-			labels: target.labels,
 			funcs: target.funcs,
 		};
 		var after = {
@@ -4272,9 +4314,7 @@
 			x1: want.x1,
 			y0: want.y0,
 			y1: want.y1,
-			grid: want.grid,
-			labels: want.labels,
-			funcs: want.funcs,
+			funcs: curveColors(want.funcs, target.color),
 		};
 		function settle() {
 			rerenderBox(target.box);
@@ -4566,8 +4606,8 @@
 	var codeDialog = document.getElementById("code-dialog");
 	var codeText = document.getElementById("code-text");
 	var CODE_PREFIX = "wb1";
-	// The tool a stroke was drawn with, two bits of the code. The fourth slot is a set of
-	// axes, which isn't a stroke at all and is written out its own way below.
+	// The tool a stroke was drawn with, two bits of the code. The fourth slot is a
+	// graph, which isn't a stroke at all and is written out its own way below.
 	var TOOLS = ["pen", "highlighter", "eraser", "graph"];
 	var PEN_TYPES = ["fountain", "ball", "brush"];
 	var COLOR_KEYS = Object.keys(THEMES.light).filter(function (k) {
@@ -4985,7 +5025,7 @@
 
 	// Versions 2 and 3 are written the same way. The difference is what the points mean:
 	// in 2 they're the line itself, in 3 they're the points a curve runs through.
-	// A set of axes in a notes code: the frame, the window of numbers, and the sums as
+	// A graph in a notes code: the frame, the window of numbers, and the sums as
 	// the text they were typed as. A whole graph comes to a few dozen characters.
 	function packGraph(out, a) {
 		out.push(3 | ((Math.max(0, COLOR_KEYS.indexOf(a.color)) & 15) << 4) | (a.grid ? 4 : 0) | (a.labels ? 8 : 0));
@@ -5355,7 +5395,7 @@
 		if (!pageIsEmpty()) added.push({ type: "clear" });
 		var box = null;
 		list.forEach(function (s) {
-			// A set of axes arrives whole; it isn't made of points.
+			// A graph arrives whole; it isn't made of points.
 			var a =
 				s.tool === "graph"
 					? s

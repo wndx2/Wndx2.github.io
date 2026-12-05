@@ -394,7 +394,7 @@ body {
 	transform: translate(-50%, 0);
 }
 
-/* The dialogs: a notes code, and what a set of axes shows */
+/* The dialogs: a notes code, and what a graph shows */
 dialog {
 	width: min(480px, calc(100vw - 32px));
 	padding: 18px;
@@ -467,9 +467,6 @@ dialog code {
 	background: var(--paper);
 	color: var(--icon);
 	font: 13px/1 ui-monospace, Menlo, monospace;
-}
-.fields .check {
-	gap: 8px;
 }
 #code-error,
 #graph-error {
