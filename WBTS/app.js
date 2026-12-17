@@ -19,6 +19,8 @@
 	// The size picked for each tool, as an index into SIZES. Lines, shapes and graphs
 	// have no thickness of their own: they use the pen's, so they match the writing.
 	var sizeChoice = { pen: 1, highlighter: 1, eraser: 1 };
+	// The finest ball pen: what a pair of axes is drawn with.
+	var AXIS_SIZE = SIZES.pen[0];
 	var MIN_ZOOM = 0.1;
 	var MAX_ZOOM = 8;
 	var GRID = 24;
@@ -113,6 +115,8 @@
 	// Where the page sits on screen: screen = page * s + (x, y).
 	// The board fills the window, so screen and client coordinates are the same.
 	var view = { x: 0, y: 0, s: 1 };
+	// Locked: nothing moves or zooms the page until it's unlocked again.
+	var viewLocked = false;
 	var dpr = 1;
 	var width = 0;
 	var height = 0;
@@ -168,6 +172,7 @@
 	// Zoom by a factor while keeping the page point under (cx, cy) in place.
 	// pinch: part of a continuous pinch or scroll, so tiles wait for it to settle.
 	function zoomAt(cx, cy, factor, pinch) {
+		if (viewLocked) return;
 		var s = clamp(view.s * factor, MIN_ZOOM, MAX_ZOOM);
 		var px = (cx - view.x) / view.s;
 		var py = (cy - view.y) / view.s;
@@ -185,6 +190,7 @@
 	}
 
 	function panBy(dx, dy) {
+		if (viewLocked) return;
 		view.x += dx;
 		view.y += dy;
 		requestRender(true);
@@ -1267,7 +1273,7 @@
 	}
 
 	function renderLive() {
-		if (!current && !sel && !lasso && !shaping && !laserTrails.length) {
+		if (!current && !sel && !lasso && !shaping && !rubbing && !laserTrails.length) {
 			if (liveDrawn) wipe(live);
 			liveDrawn = false;
 			return;
@@ -1279,6 +1285,7 @@
 		if (lasso) drawLasso();
 		if (shaping) drawShaping(live);
 		if (current) drawCurrent();
+		if (rubbing) drawRub(live);
 		if (laserTrails.length) drawLaser(live);
 	}
 
@@ -1338,49 +1345,223 @@
 		return laserTrails.length > 0;
 	}
 
-	// Sizes are in screen pixels, so the laser looks the same at any zoom.
+	// The layers of the beam, widest first, in screen pixels: a wide soft haze, a glow,
+	// the red beam and a white-hot core.
+	var LASER_LAYERS = [
+		{ width: 22, color: "rgba(255, 40, 30, 0.10)", blur: 16 },
+		{ width: 12, color: "rgba(255, 45, 35, 0.28)" },
+		{ width: 6.5, color: "rgba(255, 45, 35, 0.95)" },
+		{ width: 3.6, color: "rgba(255, 140, 120, 1)" },
+		{ width: 1.8, color: "rgba(255, 240, 236, 1)" },
+	];
+
+	// Adds a circle, always turning the same way, so everything added to one path fills
+	// as one shape: overlaps don't double up and leave the beads a stroke per piece leaves.
+	function laserDot(path, x, y, r) {
+		path.moveTo(x + r, y);
+		path.arc(x, y, r, 0, Math.PI * 2);
+	}
+
+	// The band between two circles, turned the same way as the circles.
+	function laserBand(path, a, ra, b, rb) {
+		var dx = b.x - a.x;
+		var dy = b.y - a.y;
+		var len = len2(dx, dy);
+		if (len < 1e-6) return;
+		var nx = -dy / len;
+		var ny = dx / len;
+		var q = [
+			{ x: a.x + nx * ra, y: a.y + ny * ra },
+			{ x: b.x + nx * rb, y: b.y + ny * rb },
+			{ x: b.x - nx * rb, y: b.y - ny * rb },
+			{ x: a.x - nx * ra, y: a.y - ny * ra },
+		];
+		var area = 0;
+		for (var i = 0; i < 4; i++) {
+			var p = q[i];
+			var n = q[(i + 1) % 4];
+			area += p.x * n.y - n.x * p.y;
+		}
+		if (area < 0) q.reverse();
+		path.moveTo(q[0].x, q[0].y);
+		for (var j = 1; j < 4; j++) path.lineTo(q[j].x, q[j].y);
+		path.closePath();
+	}
+
+	// Sizes are in screen pixels, so the laser looks the same at any zoom. Each layer is
+	// one solid shape - a chain of circles joined by bands - that narrows towards the
+	// tail as it fades, so the trail reads as one beam rather than a row of dashes.
 	function drawLaser(ctx) {
 		var now = performance.now();
 		if (!trimLaser(now)) return;
 		applyView(ctx);
 		ctx.save();
 		ctx.globalCompositeOperation = "source-over";
-		ctx.setLineDash([]);
-		ctx.lineCap = "round";
-		ctx.lineJoin = "round";
+		ctx.globalAlpha = 1;
 		var px = 1 / view.s;
-		// A soft red glow, then a bright core on top.
-		[
-			{ width: 12, color: "rgba(255, 45, 35, 0.22)" },
-			{ width: 6, color: "rgba(255, 45, 35, 0.9)" },
-			{ width: 2.2, color: "rgba(255, 225, 220, 1)" },
-		].forEach(function (layer) {
-			ctx.strokeStyle = layer.color;
-			ctx.fillStyle = layer.color;
-			ctx.lineWidth = layer.width * px;
+		LASER_LAYERS.forEach(function (layer) {
+			var path = new Path2D();
 			laserTrails.forEach(function (tr) {
 				var pts = tr.points;
-				// Each piece fades and thins with age, so the tail melts away.
-				for (var i = 1; i < pts.length; i++) {
-					var life = 1 - (now - pts[i].t) / LASER_LIFE;
-					if (life <= 0) continue;
-					ctx.globalAlpha = Math.min(1, life * 1.4);
-					ctx.lineWidth = layer.width * px * (0.35 + 0.65 * life);
-					ctx.beginPath();
-					ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
-					ctx.lineTo(pts[i].x, pts[i].y);
-					ctx.stroke();
+				var prev = null;
+				var prevR = 0;
+				for (var i = 0; i < pts.length; i++) {
+					var life = clamp(1 - (now - pts[i].t) / LASER_LIFE, 0, 1);
+					var r = (layer.width * px * (0.12 + 0.88 * Math.pow(life, 0.8))) / 2;
+					if (prev) laserBand(path, prev, prevR, pts[i], r);
+					laserDot(path, pts[i].x, pts[i].y, r);
+					prev = pts[i];
+					prevR = r;
 				}
-				// The dot under the Pencil's tip.
+				// A brighter spot under the Pencil's tip.
 				if (tr.held) {
 					var tip = pts[pts.length - 1];
-					ctx.globalAlpha = 1;
-					ctx.beginPath();
-					ctx.arc(tip.x, tip.y, layer.width * px * 0.75, 0, Math.PI * 2);
-					ctx.fill();
+					laserDot(path, tip.x, tip.y, layer.width * px * 0.7);
 				}
 			});
+			if (layer.blur) {
+				ctx.shadowColor = "rgba(255, 30, 20, 0.85)";
+				ctx.shadowBlur = layer.blur * dpr;
+			} else {
+				ctx.shadowColor = "transparent";
+				ctx.shadowBlur = 0;
+			}
+			ctx.fillStyle = layer.color;
+			ctx.fill(path, "nonzero");
 		});
+		ctx.restore();
+	}
+
+	// ---------- Object eraser ----------
+	//
+	// Takes away whole strokes, pictures and graphs it touches, rather than rubbing out
+	// ink. Its reach is very thin - a couple of screen pixels past the edge of the ink -
+	// so a tap with the tip of the Pencil takes just the one thing under it.
+
+	var eraserKind = "pixel";
+	// How far past the edge of the ink still counts as touching it, in screen pixels.
+	var RUB_REACH = 2;
+	// The swipe in progress: { list, hit, last, cuts }.
+	var rubbing = null;
+
+	function objectEraser() {
+		return tool === "eraser" && eraserKind === "object";
+	}
+
+	// Does the spot (x, y) touch the ink of a? reach: in page units.
+	function rubHits(a, x, y, reach) {
+		var b = a.box;
+		if (x < b.x0 - reach || x > b.x1 + reach || y < b.y0 - reach || y > b.y1 + reach) return false;
+		if (isFramed(a)) {
+			var c = Math.cos(a.rot);
+			var sn = Math.sin(a.rot);
+			var dx = x - a.cx;
+			var dy = y - a.cy;
+			var lx = dx * c + dy * sn;
+			var ly = -dx * sn + dy * c;
+			if (Math.abs(lx) > a.w / 2 + reach || Math.abs(ly) > a.h / 2 + reach) return false;
+		} else {
+			var pts = a.points;
+			if (!pts || !pts.length) return false;
+			var total = pts[pts.length - 1].d;
+			var near = false;
+			if (pts.length === 1) {
+				near = len2(x - pts[0].x, y - pts[0].y) <= halfWidth(a, pts[0], total) + reach;
+			}
+			for (var i = 1; i < pts.length && !near; i++) {
+				var r = Math.max(halfWidth(a, pts[i - 1], total), halfWidth(a, pts[i], total)) + reach;
+				near = distToSeg(x, y, pts[i - 1], pts[i]) <= r;
+			}
+			if (!near) return false;
+		}
+		// A spot that was rubbed out of it with the pixel eraser isn't it any more.
+		var cuts = rubbing.cuts.get(a);
+		if (!cuts) rubbing.cuts.set(a, (cuts = cutsOf(a)));
+		return !cuts.length || !underErasers(x, y, cuts, 0);
+	}
+
+	function rubAt(x, y) {
+		var reach = RUB_REACH / view.s;
+		// Newest first, so a tap where two things cross takes the one on top.
+		for (var i = rubbing.list.length - 1; i >= 0; i--) {
+			var a = rubbing.list[i];
+			if (a.deleted || !rubHits(a, x, y, reach)) continue;
+			a.deleted = true;
+			rubbing.hit.push(a);
+			rerenderBox(a.box);
+		}
+	}
+
+	function rubTo(p) {
+		var last = rubbing.last;
+		var step = Math.max(RUB_REACH / view.s, 0.25);
+		var n = Math.ceil(len2(p.x - last.x, p.y - last.y) / step);
+		for (var i = 1; i <= n; i++) rubAt(last.x + ((p.x - last.x) * i) / n, last.y + ((p.y - last.y) * i) / n);
+		rubbing.last = p;
+	}
+
+	function startRub(e) {
+		activeId = e.pointerId;
+		activeType = e.pointerType;
+		var p = toPage(e);
+		rubbing = { list: selectable(), hit: [], last: p, cuts: new Map() };
+		rubAt(p.x, p.y);
+		requestRender();
+	}
+
+	function moveRub(e) {
+		var events = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+		if (!events || !events.length) events = [e];
+		for (var i = 0; i < events.length; i++) rubTo(toPage(events[i]));
+		requestRender();
+	}
+
+	// cancelled: a palm or a second finger, so whatever it took comes back.
+	function endRub(cancelled) {
+		var r = rubbing;
+		rubbing = null;
+		activeId = null;
+		activeType = null;
+		requestRender();
+		if (!r || !r.hit.length) return;
+		var list = r.hit;
+		var box = listBox(list);
+		if (cancelled) {
+			list.forEach(function (a) {
+				a.deleted = false;
+			});
+			rerenderBox(box);
+			return;
+		}
+		recordOp({
+			redo: function () {
+				list.forEach(function (a) {
+					a.deleted = true;
+				});
+				rerenderBox(box);
+			},
+			undo: function () {
+				list.forEach(function (a) {
+					a.deleted = false;
+				});
+				rerenderBox(box);
+			},
+		});
+	}
+
+	// A small ring where the tip is.
+	function drawRub(ctx) {
+		var p = rubbing.last;
+		applyView(ctx);
+		ctx.save();
+		ctx.globalCompositeOperation = "source-over";
+		ctx.globalAlpha = 0.5;
+		ctx.setLineDash([]);
+		ctx.strokeStyle = palette.ink;
+		ctx.lineWidth = 1 / view.s;
+		ctx.beginPath();
+		ctx.arc(p.x, p.y, 4 / view.s, 0, Math.PI * 2);
+		ctx.stroke();
 		ctx.restore();
 	}
 
@@ -1652,7 +1833,7 @@
 		if (e.pointerType === "mouse" && e.button !== 0) return;
 		e.preventDefault();
 		// A tap on the page while a menu is open only closes the menu.
-		if (!penMenu.hidden || !shapeMenu.hidden || !copyMenu.hidden || !notesMenu.hidden || !moreMenu.hidden || !themeMenu.hidden) {
+		if (!penMenu.hidden || !shapeMenu.hidden || !eraserMenu.hidden || !copyMenu.hidden || !notesMenu.hidden || !moreMenu.hidden || !themeMenu.hidden) {
 			closeMenus();
 			return;
 		}
@@ -1693,9 +1874,12 @@
 
 		// A line, a circle or a graph is dragged out, and the laser drawn. Same rules: a
 		// finger landing while the Pencil draws is a palm, two fingers still move the page.
-		if (tool === SHAPE || tool === GRAPH || tool === LASER) {
-			var busy = tool === LASER ? !!laserTrail : !!shaping;
-			var stop = tool === LASER ? endLaser : function () {
+		if (tool === SHAPE || tool === GRAPH || tool === LASER || objectEraser()) {
+			var rub = objectEraser();
+			var busy = tool === LASER ? !!laserTrail : rub ? !!rubbing : !!shaping;
+			var stop = tool === LASER ? endLaser : rub ? function () {
+				endRub(true);
+			} : function () {
 				endShape(true);
 			};
 			if (e.pointerType === "touch") {
@@ -1725,6 +1909,7 @@
 			}
 			if (busy) return;
 			if (tool === LASER) startLaser(e);
+			else if (rub) startRub(e);
 			else startShape(e);
 			return;
 		}
@@ -1775,6 +1960,10 @@
 			moveLaser(e);
 			return;
 		}
+		if (rubbing && e.pointerId === activeId) {
+			moveRub(e);
+			return;
+		}
 		if (current && e.pointerId === activeId) {
 			moveStroke(e);
 			return;
@@ -1800,6 +1989,10 @@
 		}
 		if (laserTrail && e.pointerId === activeId) {
 			endLaser();
+			return;
+		}
+		if (rubbing && e.pointerId === activeId) {
+			endRub(cancelled && activeType !== "pen");
 			return;
 		}
 		if (!current || e.pointerId !== activeId) return;
@@ -1907,7 +2100,7 @@
 
 	// Not partway through a gesture: the step it's about to make would land on top.
 	function busy() {
-		return !!(current || grab || lasso || shaping);
+		return !!(current || grab || lasso || shaping || rubbing);
 	}
 
 	function undo() {
@@ -1952,7 +2145,8 @@
 		if (name === "pen" || name === "highlighter") inkTool = name;
 		press(".tool", "tool", tool);
 		// The lasso and the laser have no colour or thickness of their own, so neither picker shows.
-		var picking = tool !== LASSO && tool !== LASER;
+		// Nor does the object eraser, which is always thin.
+		var picking = tool !== LASSO && tool !== LASER && !objectEraser();
 		// Lines and graphs take the pen's colours: a highlighter-yellow graph is no use.
 		var showing = tool === SHAPE || tool === GRAPH ? "pen" : inkTool;
 		// Show the colours of the pen or the highlighter, whichever is in hand or was last.
@@ -1985,6 +2179,12 @@
 					else shapeMenu.hidden = true;
 					return;
 				}
+				if (which === "eraser") {
+					var wasOpen = !eraserMenu.hidden;
+					closeMenus();
+					if (!wasOpen) placeMenu(eraserMenu, b);
+					return;
+				}
 				if (which === GRAPH) {
 					closeMenus();
 					showGraphDialog(null);
@@ -2001,11 +2201,13 @@
 	var penMenu = document.getElementById("pen-menu");
 	var themeMenu = document.getElementById("theme-menu");
 	var shapeMenu = document.getElementById("shape-menu");
+	var eraserMenu = document.getElementById("eraser-menu");
 
 	// Shuts every menu that's open.
 	function closeMenus() {
 		penMenu.hidden = true;
 		shapeMenu.hidden = true;
+		eraserMenu.hidden = true;
 		copyMenu.hidden = true;
 		notesMenu.hidden = true;
 		moreMenu.hidden = true;
@@ -2079,6 +2281,7 @@
 		[
 			[penMenu, '[data-tool="pen"]'],
 			[shapeMenu, '[data-tool="shape"]'],
+			[eraserMenu, '[data-tool="eraser"]'],
 			[copyMenu, "#copy"],
 			[notesMenu, "#notes"],
 			[moreMenu, "#more"],
@@ -2089,6 +2292,18 @@
 			m[0].hidden = true;
 		});
 		if (!(t.closest && t.closest(".picker"))) closePickers();
+	});
+
+	eraserMenu.querySelectorAll("button").forEach(function (b) {
+		b.addEventListener("click", function () {
+			eraserKind = b.dataset.eraser;
+			eraserMenu.querySelectorAll("button").forEach(function (o) {
+				o.setAttribute("aria-checked", String(o === b));
+			});
+			eraserMenu.hidden = true;
+			selectTool("eraser");
+			toast(eraserKind === "object" ? "Object eraser" : "Pixel eraser");
+		});
 	});
 
 	penMenu.querySelectorAll("button").forEach(function (b) {
@@ -3576,23 +3791,50 @@
 				straightPoints({ x: a.x, y: b.y }, { x: a.x, y: a.y }),
 			];
 		}
+		if (kind === "axes") return axesRuns(from, to);
 		var runs = [straightPoints(from, to)];
 		if (kind === "arrow") {
-			var dx = to.x - from.x;
-			var dy = to.y - from.y;
-			var len = len2(dx, dy);
-			if (len > 1e-6) {
-				var size = shapeSize();
-				var head = clamp(len * 0.22, size * 2.5, size * 7);
-				var ux = dx / len;
-				var uy = dy / len;
-				// Two strokes back from the point, a fifth of a turn out to each side.
-				var spread = Math.PI / 7;
-				var c = Math.cos(spread);
-				var s = Math.sin(spread);
-				runs.push(straightPoints(to, { x: to.x - head * (ux * c - uy * s), y: to.y - head * (uy * c + ux * s) }));
-				runs.push(straightPoints(to, { x: to.x - head * (ux * c + uy * s), y: to.y - head * (uy * c - ux * s) }));
-			}
+			var len = len2(to.x - from.x, to.y - from.y);
+			var size = shapeSize();
+			arrowHead(runs, from, to, clamp(len * 0.22, size * 2.5, size * 7));
+		}
+		return runs;
+	}
+
+	// Two strokes back from the point of a line, a fifth of a turn out to each side.
+	function arrowHead(runs, from, to, head) {
+		var dx = to.x - from.x;
+		var dy = to.y - from.y;
+		var len = len2(dx, dy);
+		if (len < 1e-6) return;
+		var ux = dx / len;
+		var uy = dy / len;
+		var spread = Math.PI / 7;
+		var c = Math.cos(spread);
+		var s = Math.sin(spread);
+		runs.push(straightPoints(to, { x: to.x - head * (ux * c - uy * s), y: to.y - head * (uy * c + ux * s) }));
+		runs.push(straightPoints(to, { x: to.x - head * (ux * c + uy * s), y: to.y - head * (uy * c - ux * s) }));
+	}
+
+	// A pair of axes crossing where the drag started, reaching as far each way as the drag
+	// went across and up or down, with arrows on the right and at the top. A drag that's
+	// flat or upright gives only the one axis.
+	function axesRuns(o, to) {
+		var rx = Math.abs(to.x - o.x);
+		var ry = Math.abs(to.y - o.y);
+		var min = 4 / view.s;
+		var runs = [];
+		if (rx > min) {
+			var right = { x: o.x + rx, y: o.y };
+			var left = { x: o.x - rx, y: o.y };
+			runs.push(straightPoints(left, right));
+			arrowHead(runs, left, right, clamp(rx * 0.12, 5, 11));
+		}
+		if (ry > min) {
+			var top = { x: o.x, y: o.y - ry };
+			var bottom = { x: o.x, y: o.y + ry };
+			runs.push(straightPoints(bottom, top));
+			arrowHead(runs, bottom, top, clamp(ry * 0.12, 5, 11));
 		}
 		return runs;
 	}
@@ -3627,7 +3869,7 @@
 		}
 		ctx.strokeStyle = palette[shapeColor()] || palette.ink;
 		// The ball pen draws a little under its named width, so the preview matches.
-		ctx.lineWidth = shapeSize() * PENS.ball.base;
+		ctx.lineWidth = (shaping.kind === "axes" ? AXIS_SIZE : shapeSize()) * PENS.ball.base;
 		ctx.beginPath();
 		shapeRuns(shaping.kind, ends.from, ends.to).forEach(function (run) {
 			ctx.moveTo(run[0].x, run[0].y);
@@ -3682,10 +3924,15 @@
 			requestRender(true);
 			return;
 		}
-		var size = shapeSize();
+		var size = g.kind === "axes" ? AXIS_SIZE : shapeSize();
 		var color = shapeColor();
+		var runs = shapeRuns(g.kind, ends.from, ends.to);
+		if (!runs.length) {
+			requestRender(true);
+			return;
+		}
 		addActions(
-			shapeRuns(g.kind, ends.from, ends.to).map(function (run) {
+			runs.map(function (run) {
 				return inkStroke(run, size, color);
 			})
 		);
@@ -4558,6 +4805,29 @@
 	redoBtn.addEventListener("click", redo);
 	clearBtn.addEventListener("click", clearPage);
 	zoomBtn.addEventListener("click", resetZoom);
+
+	// The lock: the page stays where it is, whatever fingers or the trackpad do.
+	var lockBtn = document.getElementById("lock");
+
+	function setLocked(on, quiet) {
+		viewLocked = on;
+		lockBtn.setAttribute("aria-pressed", String(on));
+		lockBtn.setAttribute("aria-label", on ? "Unlock the page" : "Lock the page in place");
+		zoomBtn.disabled = on;
+		gesture = touches.size ? fingerState() : null;
+		try {
+			localStorage.setItem("wbts:lock", on ? "1" : "");
+		} catch (e) {}
+		if (!quiet) toast(on ? "Page locked" : "Page unlocked");
+	}
+
+	lockBtn.addEventListener("click", function () {
+		setLocked(!viewLocked);
+	});
+
+	try {
+		if (localStorage.getItem("wbts:lock") === "1") setLocked(true, true);
+	} catch (e) {}
 
 	// Escape lets a selection go; Delete gets rid of what's selected.
 	// Typing in a dialog (a notes code, a graph's sums) is typing, not editing the page.

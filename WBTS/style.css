@@ -177,6 +177,15 @@ body {
 	font-variant-numeric: tabular-nums;
 }
 
+/* The lock shows open or shut. */
+#lock .shut,
+#lock[aria-pressed="true"] .open {
+	display: none;
+}
+#lock[aria-pressed="true"] .shut {
+	display: block;
+}
+
 /* The theme button shows the page in use. */
 #theme svg {
 	display: none;
